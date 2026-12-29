@@ -39,6 +39,50 @@ jobs:
           }
           KT
           sed -i 's#</application>#<activity android:name="com.discord.nyxoraz.NyxorazActivity" android:label="Nyxoraz Panel" android:exported="true" android:taskAffinity=".nyxoraz"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application>#' app/src/main/AndroidManifest.xml
+          cat > $dir/NyxorazButton.kt <<'KT'
+          package com.discord.nyxoraz
+
+          import android.app.Activity
+          import android.app.Application
+          import android.content.ContentProvider
+          import android.content.ContentValues
+          import android.net.Uri
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.FrameLayout
+
+          class NyxorazButton : ContentProvider() {
+              override fun onCreate(): Boolean {
+                  val app = context?.applicationContext as? Application ?: return false
+                  app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+                      override fun onActivityResumed(activity: Activity) {
+                          if (activity is NyxorazActivity) return
+                          val root = activity.window.decorView as? FrameLayout ?: return
+                          if (root.findViewWithTag<Button>("nyxoraz") != null) return
+                          val button = Button(activity)
+                          button.tag = "nyxoraz"
+                          button.text = "NX"
+                          button.setOnClickListener { NyxorazPanel.show(activity) }
+                          root.addView(button, FrameLayout.LayoutParams(150, 130, Gravity.END or Gravity.CENTER_VERTICAL))
+                      }
+                      override fun onActivityCreated(a: Activity, b: Bundle?) = Unit
+                      override fun onActivityStarted(a: Activity) = Unit
+                      override fun onActivityPaused(a: Activity) = Unit
+                      override fun onActivityStopped(a: Activity) = Unit
+                      override fun onActivitySaveInstanceState(a: Activity, b: Bundle) = Unit
+                      override fun onActivityDestroyed(a: Activity) = Unit
+                  })
+                  return true
+              }
+              override fun query(u: Uri, p: Array<String>?, s: String?, a: Array<String>?, o: String?): android.database.Cursor? = null
+              override fun getType(u: Uri): String? = null
+              override fun insert(u: Uri, v: ContentValues?): Uri? = null
+              override fun delete(u: Uri, s: String?, a: Array<String>?) = 0
+              override fun update(u: Uri, v: ContentValues?, s: String?, a: Array<String>?) = 0
+          }
+          KT
+          sed -i 's#</application>#<provider android:name="com.discord.nyxoraz.NyxorazButton" android:authorities="${applicationId}.nyxoraz" android:exported="false"/></application>#' app/src/main/AndroidManifest.xml
       - name: Rename the app to Nyxoraz
         working-directory: src
         run: |
