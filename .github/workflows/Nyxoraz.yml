@@ -103,6 +103,7 @@ jobs:
       - name: Add Nyxoraz
         working-directory: src
         run: |
+          rm -f app/google-services.json
           dir=app/src/main/java/com/discord/nyxoraz
           mkdir -p $dir
           cat > $dir/NyxorazDsp.kt << 'KT1'
