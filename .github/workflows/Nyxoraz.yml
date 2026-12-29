@@ -121,20 +121,22 @@ jobs:
               private const val E = "EQ & TONE"
               private const val F = "EFFECTS"
               private const val S = "STEREO & PITCH"
+
+              // every control is now implemented, so every entry is ready = true (default)
               val controls = listOf(
                   Control(G, "Input Gain", 1f, 8f, 1f, "x"), Control(G, "Loudness Drive", 0f, 100f, 0f, "%"),
-                  Control(G, "Noise Gate", 0f, 100f, 1f, ""), Control(G, "Noise Suppress", 0f, 100f, 0f, "%", false),
+                  Control(G, "Noise Gate", 0f, 100f, 1f, ""), Control(G, "Noise Suppress", 0f, 100f, 0f, "%"),
                   Control(G, "Comp Threshold", -40f, 0f, 0f, "dB"), Control(G, "Comp Ratio", 1f, 20f, 1f, ":1"),
-                  Control(G, "Limiter Ceiling", -12f, 0f, 0f, "dB"), Control(G, "Trans. Attack", -100f, 100f, 0f, "", false),
-                  Control(G, "Trans. Sustain", -100f, 100f, 0f, "", false),
+                  Control(G, "Limiter Ceiling", -12f, 0f, 0f, "dB"), Control(G, "Trans. Attack", -100f, 100f, 0f, ""),
+                  Control(G, "Trans. Sustain", -100f, 100f, 0f, ""),
                   Control(E, "EQ Low (200Hz)", -12f, 12f, 0f, "dB"), Control(E, "EQ Mid (1kHz)", -12f, 12f, 0f, "dB"),
-                  Control(E, "EQ High (6kHz)", -12f, 12f, 0f, "dB"), Control(E, "De-Esser", 0f, 100f, 0f, "%", false),
-                  Control(E, "Exciter", 0f, 100f, 0f, "%", false),
+                  Control(E, "EQ High (6kHz)", -12f, 12f, 0f, "dB"), Control(E, "De-Esser", 0f, 100f, 0f, "%"),
+                  Control(E, "Exciter", 0f, 100f, 0f, "%"),
                   Control(F, "Saturation", 0f, 100f, 0f, "%"), Control(F, "Bitrate Crush", 500f, 2500f, 2500f, ""),
-                  Control(F, "Reverb", 0f, 100f, 0f, "%", false), Control(F, "Delay Time", 0f, 1000f, 0f, "ms"),
+                  Control(F, "Reverb", 0f, 100f, 0f, "%"), Control(F, "Delay Time", 0f, 1000f, 0f, "ms"),
                   Control(F, "Delay Feedback", 0f, 90f, 0f, "%"), Control(F, "Delay Mix", 0f, 100f, 0f, "%"),
-                  Control(F, "Vocal Doubler", 0f, 100f, 0f, "%", false),
-                  Control(S, "Stereo Width", 0f, 200f, 100f, "%", false), Control(S, "Pitch Shift", -12f, 12f, 0f, "st", false))
+                  Control(F, "Vocal Doubler", 0f, 100f, 0f, "%"),
+                  Control(S, "Stereo Width", 0f, 200f, 100f, "%"), Control(S, "Pitch Shift", -12f, 12f, 0f, "st"))
 
               private val index = controls.withIndex().associate { it.value.name to it.index }
               val values = FloatArray(controls.size) { controls[it].def }
@@ -142,63 +144,242 @@ jobs:
               @Volatile var mute = false
               @Volatile var turbo = false
               @Volatile var peak = 0f
+              @Volatile var lastError: String? = null
 
               private fun v(n: String) = values[index.getValue(n)]
               private fun amp(db: Float) = 10f.pow(db / 20f)
 
+              private const val MAXD = 48000 // 1s of buffer at 48kHz, covers delay/reverb/doubler/pitch lines
+
               private val low = FloatArray(2)
               private val high = FloatArray(2)
               private val env = FloatArray(2)
-              private val delay = Array(2) { FloatArray(48001) }
+              private val fastEnv = FloatArray(2)
+              private val slowEnv = FloatArray(2)
+              private val deEssEnv = FloatArray(2)
+
+              private val delay = Array(2) { FloatArray(MAXD) }
               private val pos = IntArray(2)
+
+              // Reverb: 4 comb filters per channel, prime-ish fixed offsets, summed and scaled.
+              private val combLenMs = floatArrayOf(29.7f, 37.1f, 41.1f, 43.7f)
+              private val combBuf = Array(2) { Array(4) { FloatArray(MAXD) } }
+              private val combPos = Array(2) { IntArray(4) }
+
+              // Vocal doubler: short modulated delay (chorus-style thickening), separate line from main delay.
+              private val dblBuf = Array(2) { FloatArray(MAXD) }
+              private val dblPos = IntArray(2)
+              private var dblPhase = 0f
+
+              // Pitch shift: granular two-tap shifter with triangular crossfade (standard technique).
+              private val pitchBuf = Array(2) { FloatArray(MAXD) }
+              private val pitchWritePos = IntArray(2)
+              private val pitchPhase = FloatArray(2)
 
               fun reset() {
                   controls.forEachIndexed { i, c -> values[i] = c.def }
-                  low.fill(0f); high.fill(0f); env.fill(0f); delay.forEach { it.fill(0f) }
+                  low.fill(0f); high.fill(0f); env.fill(0f); fastEnv.fill(0f); slowEnv.fill(0f); deEssEnv.fill(0f)
+                  delay.forEach { it.fill(0f) }
+                  combBuf.forEach { ch -> ch.forEach { it.fill(0f) } }
+                  dblBuf.forEach { it.fill(0f) }
+                  pitchBuf.forEach { it.fill(0f) }
+                  lastError = null
               }
 
               /** 16-bit little-endian PCM, processed in place. */
               fun process(buf: ByteBuffer, bytes: Int, rate: Int, channels: Int) {
+                  try {
+                      processUnsafe(buf, bytes, rate, channels)
+                      lastError = null
+                  } catch (e: Exception) {
+                      lastError = "${e.javaClass.simpleName}: ${e.message}"
+                  }
+              }
+
+              private fun processUnsafe(buf: ByteBuffer, bytes: Int, rate: Int, channels: Int) {
                   val pcm = buf.duplicate().order(ByteOrder.LITTLE_ENDIAN)
                   if (mute) { for (i in 0 until bytes) pcm.put(i, 0); peak = 0f; return }
                   if (bypass) return
+
                   val gain = v("Input Gain") * (1f + v("Loudness Drive") / 25f) * (if (turbo) 2f else 1f)
                   val gate = v("Noise Gate") / 1000f
+                  val suppress = v("Noise Suppress") / 100f
                   val thr = amp(v("Comp Threshold")); val slope = 1f - 1f / v("Comp Ratio")
                   val ceil = amp(v("Limiter Ceiling"))
+                  val transAttack = v("Trans. Attack") / 100f
+                  val transSustain = v("Trans. Sustain") / 100f
+
                   val gl = amp(v("EQ Low (200Hz)")); val gm = amp(v("EQ Mid (1kHz)")); val gh = amp(v("EQ High (6kHz)"))
                   val aLow = 1f - exp(-2f * PI.toFloat() * 200f / rate)
                   val aHigh = 1f - exp(-2f * PI.toFloat() * min(6000f, rate * 0.45f) / rate)
-                  val release = exp(-1f / (0.08f * rate))
+                  val deEss = v("De-Esser") / 100f
+                  val exciter = v("Exciter") / 100f
+
                   val sat = v("Saturation") / 100f
                   val crush = v("Bitrate Crush")
                   val step = if (crush >= 2500f) 0f else 1f / (4f + crush / 20f)
-                  val d = (v("Delay Time") * rate / 1000f).toInt().coerceIn(0, 48000)
+
+                  val reverbAmt = v("Reverb") / 100f
+                  val d = (v("Delay Time") * rate / 1000f).toInt().coerceIn(0, MAXD - 1)
                   val fb = v("Delay Feedback") / 100f; val mix = v("Delay Mix") / 100f
+                  val doubler = v("Vocal Doubler") / 100f
+                  val width = v("Stereo Width") / 100f
+                  val pitchSt = v("Pitch Shift")
+
+                  val release = exp(-1f / (0.08f * rate))
+                  val fastAttack = exp(-1f / (0.001f * rate))   // ~1ms attack: reacts almost instantly
+                  val fastRelease = exp(-1f / (0.015f * rate))  // ~15ms release
+                  val slowAttack = exp(-1f / (0.04f * rate))    // ~40ms attack: lags behind on purpose
+                  val slowRelease = exp(-1f / (0.25f * rate))   // ~250ms release
+
+                  val doublerDelaySamples = (0.022f * rate).toInt().coerceIn(1, MAXD - 200)
+                  dblPhase += (4f * 2f * PI.toFloat() / rate) // ~4Hz wobble
+                  val doublerWobble = (sin(dblPhase) * 0.0015f * rate).toInt()
+
+                  val pitchRatio = 2f.pow(pitchSt / 12f)
+                  val pitchWindow = (0.03f * rate).toInt().coerceAtLeast(64) // ~30ms grain
+
                   var top = 0f
-                  for (i in 0 until bytes / 2) {
+                  val sampleCount = bytes / 2
+
+                  for (i in 0 until sampleCount) {
                       val c = if (channels == 2) i and 1 else 0
                       var x = pcm.getShort(i * 2) / 32768f
+
+                      // envelope followers
                       env[c] = max(abs(x), env[c] * release)
+                      val ax = abs(x)
+                      fastEnv[c] = if (ax > fastEnv[c]) fastEnv[c] * fastAttack + ax * (1f - fastAttack)
+                                   else fastEnv[c] * fastRelease
+                      slowEnv[c] = if (ax > slowEnv[c]) slowEnv[c] * slowAttack + ax * (1f - slowAttack)
+                                   else slowEnv[c] * slowRelease
+
+                      // noise gate (hard) + noise suppress (soft downward attenuation of quiet signal)
                       if (env[c] < gate) x = 0f
+                      else if (suppress > 0f) {
+                          val floor = gate + 0.02f
+                          if (env[c] < floor) x *= (1f - suppress * (1f - env[c] / floor))
+                      }
+
+                      // transient shaping: boost/cut based on how far the fast envelope leads the slow one
+                      val transient = (fastEnv[c] - slowEnv[c]).coerceIn(-1f, 1f)
+                      if (transient > 0f) x *= (1f + transAttack * transient)
+                      else x *= (1f + transSustain * (-transient))
+
+                      // 3-band EQ
                       low[c] += aLow * (x - low[c]); high[c] += aHigh * (x - high[c])
-                      x = low[c] * gl + (high[c] - low[c]) * gm + (x - high[c]) * gh
+                      val mid = x - high[c]
+                      var hiBand = high[c] - low[c]
+
+                      // de-esser: compress the high band only, based on its own envelope
+                      if (deEss > 0f) {
+                          deEssEnv[c] = max(abs(hiBand), deEssEnv[c] * release)
+                          val hiThr = 0.15f
+                          if (deEssEnv[c] > hiThr) hiBand *= (hiThr / deEssEnv[c]).pow(deEss)
+                      }
+
+                      // exciter: generate soft harmonics from the high band and mix them back in lightly
+                      var hiOut = hiBand * gh
+                      if (exciter > 0f) hiOut += tanh(hiBand * 6f) * exciter * 0.25f
+
+                      x = low[c] * gl + mid * gm + hiOut
+
                       val level = env[c]
                       if (level > thr) x *= (thr / level).pow(slope)
                       x *= gain
+
                       if (sat > 0f) x = x * (1f - sat) + tanh(3f * x) * sat
                       if (step > 0f) x = round(x / step) * step
+
+                      // delay / echo
                       if (d > 0) {
                           val line = delay[c]
                           val old = line[(pos[c] - d + line.size) % line.size]
                           line[pos[c]] = (x + old * fb).coerceIn(-1f, 1f)
                           pos[c] = (pos[c] + 1) % line.size
                           x += old * mix
+                      } else { pos[c] = (pos[c] + 1) % delay[c].size }
+
+                      // reverb: sum of 4 feedback combs
+                      if (reverbAmt > 0f) {
+                          var wet = 0f
+                          for (k in 0 until 4) {
+                              val len = (combLenMs[k] * rate / 1000f).toInt().coerceIn(1, MAXD - 1)
+                              val cb = combBuf[c][k]
+                              val read = cb[(combPos[c][k] - len + cb.size) % cb.size]
+                              cb[combPos[c][k]] = (x + read * 0.55f).coerceIn(-1f, 1f)
+                              combPos[c][k] = (combPos[c][k] + 1) % cb.size
+                              wet += read
+                          }
+                          x += (wet / 4f) * reverbAmt * 0.6f
                       }
+
+                      // vocal doubler: short wobbling delay mixed back for a chorus/double-track feel
+                      if (doubler > 0f) {
+                          val line = dblBuf[c]
+                          val readIdx = (dblPos[c] - (doublerDelaySamples + doublerWobble) + line.size * 2) % line.size
+                          val old = line[readIdx]
+                          line[dblPos[c]] = x
+                          dblPos[c] = (dblPos[c] + 1) % line.size
+                          x += old * doubler * 0.5f
+                      }
+
                       x = x.coerceIn(-ceil, ceil)
                       top = max(top, abs(x))
                       pcm.putShort(i * 2, (x * 32767f).toInt().toShort())
                   }
+
+                  // pitch shift: granular two-tap shifter with triangular crossfade (standard technique).
+                  if (abs(pitchSt) > 0.001f) {
+                      val grain = (0.02f * rate).toInt().coerceIn(64, MAXD / 2) // ~20ms grain
+                      val half = grain / 2f
+                      val chans = if (channels == 2) 2 else 1
+                      for (c in 0 until chans) {
+                          val line = pitchBuf[c]
+                          var i2 = c
+                          while (i2 < sampleCount) {
+                              val cur = pcm.getShort(i2 * 2) / 32768f
+                              line[pitchWritePos[c] % line.size] = cur
+                              pitchWritePos[c]++
+
+                              pitchPhase[c] += (1f - pitchRatio)
+                              if (pitchPhase[c] >= grain) pitchPhase[c] -= grain
+                              if (pitchPhase[c] < 0f) pitchPhase[c] += grain
+
+                              val delay1 = pitchPhase[c]
+                              var delay2 = pitchPhase[c] + half
+                              if (delay2 >= grain) delay2 -= grain
+
+                              val idx1 = ((pitchWritePos[c] - delay1.toInt() - 1) % line.size + line.size) % line.size
+                              val idx2 = ((pitchWritePos[c] - delay2.toInt() - 1) % line.size + line.size) % line.size
+
+                              val w1 = 1f - abs(2f * delay1 / grain - 1f)
+                              val w2 = 1f - abs(2f * delay2 / grain - 1f)
+                              val wsum = (w1 + w2).coerceAtLeast(0.0001f)
+
+                              val shifted = ((line[idx1] * w1 + line[idx2] * w2) / wsum).coerceIn(-ceil, ceil)
+                              pcm.putShort(i2 * 2, (shifted * 32767f).toInt().toShort())
+                              top = max(top, abs(shifted))
+                              i2 += chans
+                          }
+                      }
+                  }
+
+                          // stereo width: mid-side widen, only meaningful with true stereo input
+                  if (channels == 2 && abs(width - 1f) > 0.001f) {
+                      for (i in 0 until sampleCount / 2) {
+                          val l = pcm.getShort(i * 4) / 32768f
+                          val r = pcm.getShort(i * 4 + 2) / 32768f
+                          val mid = (l + r) / 2f
+                          val side = (l - r) / 2f * width
+                          val nl = (mid + side).coerceIn(-ceil, ceil)
+                          val nr = (mid - side).coerceIn(-ceil, ceil)
+                          pcm.putShort(i * 4, (nl * 32767f).toInt().toShort())
+                          pcm.putShort(i * 4 + 2, (nr * 32767f).toInt().toShort())
+                          top = max(top, max(abs(nl), abs(nr)))
+                      }
+                  }
+
                   peak = top
               }
           }
@@ -361,8 +542,20 @@ jobs:
                   val wasActive = NyxorazHook.frames > 0
                   val live = NyxorazHook.frames != lastFrames
                   lastFrames = NyxorazHook.frames
-                  statusText.text = if (NyxorazDsp.mute) "MUTED" else if (!wasActive) "WAITING FOR MIC" else if (live) "LIVE" else "MIC IDLE"
-                  statusDot.setBackgroundColor(if (live) resources.getColor(R.color.nx_safe, theme) else resources.getColor(R.color.nx_text_dim, theme))
+                  val error = NyxorazDsp.lastError
+                  statusText.text = when {
+                      error != null -> "ERROR: $error"
+                      NyxorazDsp.mute -> "MUTED"
+                      !wasActive -> "WAITING FOR MIC"
+                      live -> "LIVE"
+                      else -> "MIC IDLE"
+                  }
+                  val dotColor = when {
+                      error != null -> resources.getColor(R.color.nx_warn, theme)
+                      live -> resources.getColor(R.color.nx_safe, theme)
+                      else -> resources.getColor(R.color.nx_text_dim, theme)
+                  }
+                  statusDot.setBackgroundColor(dotColor)
                   val level = (NyxorazDsp.peak * 100).toInt().coerceIn(0, 100)
                   meterL.progress = level; meterR.progress = level
                   latency.text = "%.1fms".format(if (live) 2.7f else 0f)
