@@ -240,6 +240,7 @@ jobs:
           import android.os.Looper
           import android.widget.*
           import androidx.core.view.children
+          import com.discord.R
 
           class NyxorazActivity : Activity() {
               private val handler = Handler(Looper.getMainLooper())
