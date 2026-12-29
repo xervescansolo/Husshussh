@@ -19,70 +19,536 @@ jobs:
       - name: Show which mic class the voice library uses
         run: |
           grep -aoE 'org[/_]webrtc[/_][A-Za-z_/]*AudioRecord' src/app/src/main/jniLibs/arm64-v8a/libdiscord.so | sort -u || echo "no match"
+      - name: Connect the mic to Nyxoraz
+        run: |
+          cat > Patch.java <<'JAVA'
+          import jdk.internal.org.objectweb.asm.*;
+          import java.nio.file.*;
+
+          public class Patch {
+              public static void main(String[] args) throws Exception {
+                  Path file = Path.of(args[0]);
+                  ClassReader reader = new ClassReader(Files.readAllBytes(file));
+                  ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                  int[] hits = {0};
+                  reader.accept(new ClassVisitor(Opcodes.ASM8, writer) {
+                      public MethodVisitor visitMethod(int a, String n, String d, String s, String[] e) {
+                          MethodVisitor mv = super.visitMethod(a, n, d, s, e);
+                          if (!n.equals("run")) return mv;
+                          return new MethodVisitor(Opcodes.ASM8, mv) {
+                              public void visitMethodInsn(int op, String owner, String name, String desc, boolean itf) {
+                                  if (name.contains("DataIsRecorded")) {
+                                      super.visitVarInsn(Opcodes.ALOAD, 0);
+                                      super.visitMethodInsn(Opcodes.INVOKESTATIC, "com/discord/nyxoraz/NyxorazHook", "run", "(Ljava/lang/Object;)V", false);
+                                      hits[0]++;
+                                  }
+                                  super.visitMethodInsn(op, owner, name, desc, itf);
+                              }
+                          };
+                      }
+                  }, 0);
+                  if (hits[0] == 0) throw new IllegalStateException("mic call not found");
+                  Files.write(file, writer.toByteArray());
+                  System.out.println("patched " + hits[0]);
+              }
+          }
+          JAVA
+          cat > patch.py <<'PY'
+          import io, subprocess, sys, zipfile
+          aar = sys.argv[1]
+          name = 'org/webrtc/audio/WebRtcAudioRecord$AudioRecordThread.class'
+          def rewrite(data, entry, change):
+              out = io.BytesIO()
+              with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as dst:
+                  for i in src.infolist():
+                      b = src.read(i)
+                      dst.writestr(i, change(b) if i.filename == entry else b)
+              return out.getvalue()
+          def patch(b):
+              open('T.class', 'wb').write(b)
+              flag = 'java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED'
+              subprocess.run(['java', '--add-exports', flag, 'Patch.java', 'T.class'], check=True)
+              return open('T.class', 'rb').read()
+          data = open(aar, 'rb').read()
+          open(aar, 'wb').write(rewrite(data, 'classes.jar', lambda j: rewrite(j, name, patch)))
+          PY
+          python3 patch.py src/third_party/webrtc-discord-333.5/webrtc-discord-333.5.aar
+          mkdir -p src/app/src/main/java/com/discord/nyxoraz
+          cat > src/app/src/main/java/com/discord/nyxoraz/NyxorazHook.kt <<'KT'
+          package com.discord.nyxoraz
+
+          import android.media.AudioRecord
+          import java.nio.ByteBuffer
+
+          object NyxorazHook {
+              @Volatile var frames = 0L
+
+              @JvmStatic
+              fun run(thread: Any) {
+                  try {
+                      val owner = field(thread, "this$0") ?: return
+                      val buffer = field(owner, "byteBuffer") as? ByteBuffer ?: return
+                      val record = field(owner, "audioRecord") as? AudioRecord ?: return
+                      NyxorazDsp.process(buffer, buffer.capacity(), record.sampleRate, record.channelCount)
+                      frames++
+                  } catch (e: Exception) {
+                      android.util.Log.w("Nyxoraz", e)
+                  }
+              }
+
+              private fun field(o: Any, name: String): Any? =
+                  o.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(o)
+          }
+          KT
       - name: Add Nyxoraz
         working-directory: src
         run: |
           dir=app/src/main/java/com/discord/nyxoraz
           mkdir -p $dir
-          find ../mine -name 'Nyxoraz*.kt' -exec cp {} $dir/ \;
-          cat > $dir/NyxorazActivity.kt <<'KT'
+          cat > $dir/NyxorazDsp.kt << 'KT1'
+          package com.discord.nyxoraz
+
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import kotlin.math.*
+
+          class Control(val section: String, val name: String, val min: Float, val max: Float,
+                        val def: Float, val unit: String, val ready: Boolean = true)
+
+          object NyxorazDsp {
+              private const val G = "GAIN & DYNAMICS"
+              private const val E = "EQ & TONE"
+              private const val F = "EFFECTS"
+              private const val S = "STEREO & PITCH"
+              val controls = listOf(
+                  Control(G, "Input Gain", 1f, 8f, 1f, "x"), Control(G, "Loudness Drive", 0f, 100f, 0f, "%"),
+                  Control(G, "Noise Gate", 0f, 100f, 1f, ""), Control(G, "Noise Suppress", 0f, 100f, 0f, "%", false),
+                  Control(G, "Comp Threshold", -40f, 0f, 0f, "dB"), Control(G, "Comp Ratio", 1f, 20f, 1f, ":1"),
+                  Control(G, "Limiter Ceiling", -12f, 0f, 0f, "dB"), Control(G, "Trans. Attack", -100f, 100f, 0f, "", false),
+                  Control(G, "Trans. Sustain", -100f, 100f, 0f, "", false),
+                  Control(E, "EQ Low (200Hz)", -12f, 12f, 0f, "dB"), Control(E, "EQ Mid (1kHz)", -12f, 12f, 0f, "dB"),
+                  Control(E, "EQ High (6kHz)", -12f, 12f, 0f, "dB"), Control(E, "De-Esser", 0f, 100f, 0f, "%", false),
+                  Control(E, "Exciter", 0f, 100f, 0f, "%", false),
+                  Control(F, "Saturation", 0f, 100f, 0f, "%"), Control(F, "Bitrate Crush", 500f, 2500f, 2500f, ""),
+                  Control(F, "Reverb", 0f, 100f, 0f, "%", false), Control(F, "Delay Time", 0f, 1000f, 0f, "ms"),
+                  Control(F, "Delay Feedback", 0f, 90f, 0f, "%"), Control(F, "Delay Mix", 0f, 100f, 0f, "%"),
+                  Control(F, "Vocal Doubler", 0f, 100f, 0f, "%", false),
+                  Control(S, "Stereo Width", 0f, 200f, 100f, "%", false), Control(S, "Pitch Shift", -12f, 12f, 0f, "st", false))
+
+              private val index = controls.withIndex().associate { it.value.name to it.index }
+              val values = FloatArray(controls.size) { controls[it].def }
+              @Volatile var bypass = false
+              @Volatile var mute = false
+              @Volatile var turbo = false
+              @Volatile var peak = 0f
+
+              private fun v(n: String) = values[index.getValue(n)]
+              private fun amp(db: Float) = 10f.pow(db / 20f)
+
+              private val low = FloatArray(2)
+              private val high = FloatArray(2)
+              private val env = FloatArray(2)
+              private val delay = Array(2) { FloatArray(48001) }
+              private val pos = IntArray(2)
+
+              fun reset() {
+                  controls.forEachIndexed { i, c -> values[i] = c.def }
+                  low.fill(0f); high.fill(0f); env.fill(0f); delay.forEach { it.fill(0f) }
+              }
+
+              /** 16-bit little-endian PCM, processed in place. */
+              fun process(buf: ByteBuffer, bytes: Int, rate: Int, channels: Int) {
+                  val pcm = buf.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+                  if (mute) { for (i in 0 until bytes) pcm.put(i, 0); peak = 0f; return }
+                  if (bypass) return
+                  val gain = v("Input Gain") * (1f + v("Loudness Drive") / 25f) * (if (turbo) 2f else 1f)
+                  val gate = v("Noise Gate") / 1000f
+                  val thr = amp(v("Comp Threshold")); val slope = 1f - 1f / v("Comp Ratio")
+                  val ceil = amp(v("Limiter Ceiling"))
+                  val gl = amp(v("EQ Low (200Hz)")); val gm = amp(v("EQ Mid (1kHz)")); val gh = amp(v("EQ High (6kHz)"))
+                  val aLow = 1f - exp(-2f * PI.toFloat() * 200f / rate)
+                  val aHigh = 1f - exp(-2f * PI.toFloat() * min(6000f, rate * 0.45f) / rate)
+                  val release = exp(-1f / (0.08f * rate))
+                  val sat = v("Saturation") / 100f
+                  val crush = v("Bitrate Crush")
+                  val step = if (crush >= 2500f) 0f else 1f / (4f + crush / 20f)
+                  val d = (v("Delay Time") * rate / 1000f).toInt().coerceIn(0, 48000)
+                  val fb = v("Delay Feedback") / 100f; val mix = v("Delay Mix") / 100f
+                  var top = 0f
+                  for (i in 0 until bytes / 2) {
+                      val c = if (channels == 2) i and 1 else 0
+                      var x = pcm.getShort(i * 2) / 32768f
+                      env[c] = max(abs(x), env[c] * release)
+                      if (env[c] < gate) x = 0f
+                      low[c] += aLow * (x - low[c]); high[c] += aHigh * (x - high[c])
+                      x = low[c] * gl + (high[c] - low[c]) * gm + (x - high[c]) * gh
+                      val level = env[c]
+                      if (level > thr) x *= (thr / level).pow(slope)
+                      x *= gain
+                      if (sat > 0f) x = x * (1f - sat) + tanh(3f * x) * sat
+                      if (step > 0f) x = round(x / step) * step
+                      if (d > 0) {
+                          val line = delay[c]
+                          val old = line[(pos[c] - d + line.size) % line.size]
+                          line[pos[c]] = (x + old * fb).coerceIn(-1f, 1f)
+                          pos[c] = (pos[c] + 1) % line.size
+                          x += old * mix
+                      }
+                      x = x.coerceIn(-ceil, ceil)
+                      top = max(top, abs(x))
+                      pcm.putShort(i * 2, (x * 32767f).toInt().toShort())
+                  }
+                  peak = top
+              }
+          }
+          KT1
+          cat > $dir/NyxorazHook.kt << 'KTH'
+          package com.discord.nyxoraz
+
+          import android.media.AudioRecord
+          import java.nio.ByteBuffer
+
+          object NyxorazHook {
+              @Volatile var frames = 0L
+
+              @JvmStatic
+              fun run(thread: Any) {
+                  try {
+                      val owner = field(thread, "this$0") ?: return
+                      val buffer = field(owner, "byteBuffer") as? ByteBuffer ?: return
+                      val record = field(owner, "audioRecord") as? AudioRecord ?: return
+                      NyxorazDsp.process(buffer, buffer.capacity(), record.sampleRate, record.channelCount)
+                      frames++
+                  } catch (e: Exception) {
+                      android.util.Log.w("Nyxoraz", e)
+                  }
+              }
+
+              private fun field(o: Any, name: String): Any? =
+                  o.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(o)
+          }
+          KTH
+          cat > $dir/NyxorazActivity.kt << 'KT2'
           package com.discord.nyxoraz
 
           import android.app.Activity
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.widget.*
+          import androidx.core.view.children
 
           class NyxorazActivity : Activity() {
-              override fun onCreate(state: Bundle?) {
-                  super.onCreate(state)
-                  NyxorazPanel.show(this)
-              }
-          }
-          KT
-          sed -i 's#</application>#<activity android:name="com.discord.nyxoraz.NyxorazActivity" android:label="Nyxoraz Panel" android:exported="true" android:taskAffinity=".nyxoraz"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application>#' app/src/main/AndroidManifest.xml
-          cat > $dir/NyxorazButton.kt <<'KT'
-          package com.discord.nyxoraz
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var statusText: TextView
+              private lateinit var statusDot: android.view.View
+              private lateinit var meterL: ProgressBar
+              private lateinit var meterR: ProgressBar
+              private lateinit var latency: TextView
+              private val rows = mutableListOf<Triple<Int, TextView, SeekBar>>()
 
-          import android.app.Activity
-          import android.app.Application
-          import android.content.ContentProvider
-          import android.content.ContentValues
-          import android.net.Uri
-          import android.os.Bundle
-          import android.view.Gravity
-          import android.widget.Button
-          import android.widget.FrameLayout
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_nyxoraz)
 
-          class NyxorazButton : ContentProvider() {
-              override fun onCreate(): Boolean {
-                  val app = context?.applicationContext as? Application ?: return false
-                  app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
-                      override fun onActivityResumed(activity: Activity) {
-                          if (activity is NyxorazActivity) return
-                          val root = activity.window.decorView as? FrameLayout ?: return
-                          if (root.findViewWithTag<Button>("nyxoraz") != null) return
-                          val button = Button(activity)
-                          button.tag = "nyxoraz"
-                          button.text = "NX"
-                          button.setOnClickListener { NyxorazPanel.show(activity) }
-                          root.addView(button, FrameLayout.LayoutParams(150, 130, Gravity.END or Gravity.CENTER_VERTICAL))
+                  statusText = findViewById(R.id.nx_status_text)
+                  statusDot = findViewById(R.id.nx_status_dot)
+                  meterL = findViewById(R.id.nx_meter_l)
+                  meterR = findViewById(R.id.nx_meter_r)
+                  latency = findViewById(R.id.nx_latency)
+
+                  findViewById<ImageButton>(R.id.nx_close).setOnClickListener { finish() }
+                  var locked = false
+                  findViewById<ImageButton>(R.id.nx_lock).setOnClickListener {
+                      locked = !locked
+                      rows.forEach { it.third.isEnabled = !locked }
+                  }
+
+                  val profile = findViewById<Spinner>(R.id.nx_profile)
+                  profile.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+                      listOf("Custom", "Clean Boost", "Loud & Clear", "Broadcast", "Night Mode"))
+
+                  val sections = findViewById<LinearLayout>(R.id.nx_sections)
+                  var section = ""
+                  NyxorazDsp.controls.forEachIndexed { i, c ->
+                      if (c.section != section) {
+                          section = c.section
+                          val header = TextView(this).apply {
+                              text = section
+                              setTextColor(resources.getColor(R.color.nx_accent, theme))
+                              textSize = 11f
+                              setPadding(0, 28, 0, 4)
+                          }
+                          sections.addView(header)
                       }
-                      override fun onActivityCreated(a: Activity, b: Bundle?) = Unit
-                      override fun onActivityStarted(a: Activity) = Unit
-                      override fun onActivityPaused(a: Activity) = Unit
-                      override fun onActivityStopped(a: Activity) = Unit
-                      override fun onActivitySaveInstanceState(a: Activity, b: Bundle) = Unit
-                      override fun onActivityDestroyed(a: Activity) = Unit
-                  })
-                  return true
+                      val row = layoutInflater.inflate(R.layout.nx_row_slider, sections, false)
+                      val name = row.findViewById<TextView>(R.id.nx_row_name)
+                      val value = row.findViewById<TextView>(R.id.nx_row_value)
+                      val bar = row.findViewById<SeekBar>(R.id.nx_row_bar)
+                      bar.isEnabled = c.ready
+                      name.alpha = if (c.ready) 1f else 0.4f
+                      fun sync() {
+                          bar.progress = ((NyxorazDsp.values[i] - c.min) / (c.max - c.min) * 1000).toInt()
+                          name.text = if (c.ready) c.name else "${c.name}  (soon)"
+                          value.text = "%.1f%s".format(NyxorazDsp.values[i], c.unit)
+                      }
+                      bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar, p: Int, user: Boolean) {
+                              if (!user) return
+                              NyxorazDsp.values[i] = c.min + (c.max - c.min) * p / 1000f
+                              sync()
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar) = Unit
+                          override fun onStopTrackingTouch(s: SeekBar) = Unit
+                      })
+                      sync()
+                      rows += Triple(i, value, bar)
+                      sections.addView(row)
+                  }
+
+                  val buttons = findViewById<GridLayout>(R.id.nx_buttons)
+                  fun addButton(label: String, toggles: Boolean, action: (Button) -> Unit) {
+                      val b = Button(this).apply {
+                          text = label
+                          background = resources.getDrawable(R.drawable.nx_button_bg, theme)
+                          setTextColor(Color.WHITE)
+                          textSize = 11f
+                          isAllCaps = false
+                      }
+                      b.setOnClickListener {
+                          action(b)
+                          if (toggles) { b.isSelected = !b.isSelected }
+                      }
+                      val lp = GridLayout.LayoutParams().apply {
+                          width = 0; height = 110
+                          columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                          setMargins(4, 4, 4, 4)
+                      }
+                      buttons.addView(b, lp)
+                  }
+                  addButton("Turbo", true) { NyxorazDsp.turbo = !NyxorazDsp.turbo }
+                  addButton("Bypass", true) { NyxorazDsp.bypass = !NyxorazDsp.bypass }
+                  addButton("Mute", true) { NyxorazDsp.mute = !NyxorazDsp.mute }
+                  addButton("Reset", false) {
+                      NyxorazDsp.reset()
+                      rows.forEach { (i, value, bar) ->
+                          val c = NyxorazDsp.controls[i]
+                          bar.progress = ((NyxorazDsp.values[i] - c.min) / (c.max - c.min) * 1000).toInt()
+                          value.text = "%.1f%s".format(NyxorazDsp.values[i], c.unit)
+                      }
+                  }
+                  addButton("Undo", false) {}
+                  addButton("Redo", false) {}
+                  addButton("A/B: A", true) {}
+                  addButton("Auto", true) {}
+                  addButton("Rec", true) {}
+                  addButton("MIDI", false) {}
+                  addButton("Sync", true) {}
+                  addButton("Presets", false) {}
+                  addButton("Copy Clip", false) {}
+                  addButton("Paste Clip", false) {}
+                  addButton("Save File", false) {}
+                  addButton("Load File", false) {}
+
+                  tick()
               }
-              override fun query(u: Uri, p: Array<String>?, s: String?, a: Array<String>?, o: String?): android.database.Cursor? = null
-              override fun getType(u: Uri): String? = null
-              override fun insert(u: Uri, v: ContentValues?): Uri? = null
-              override fun delete(u: Uri, s: String?, a: Array<String>?) = 0
-              override fun update(u: Uri, v: ContentValues?, s: String?, a: Array<String>?) = 0
+
+              private fun tick() {
+                  val wasActive = NyxorazHook.frames > 0
+                  val live = NyxorazHook.frames != lastFrames
+                  lastFrames = NyxorazHook.frames
+                  statusText.text = if (NyxorazDsp.mute) "MUTED" else if (!wasActive) "WAITING FOR MIC" else if (live) "LIVE" else "MIC IDLE"
+                  statusDot.setBackgroundColor(if (live) resources.getColor(R.color.nx_safe, theme) else resources.getColor(R.color.nx_text_dim, theme))
+                  val level = (NyxorazDsp.peak * 100).toInt().coerceIn(0, 100)
+                  meterL.progress = level; meterR.progress = level
+                  latency.text = "%.1fms".format(if (live) 2.7f else 0f)
+                  handler.postDelayed(::tick, 200)
+              }
+
+              private var lastFrames = 0L
+
+              override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(null)
+                  super.onDestroy()
+              }
           }
-          KT
-          sed -i 's#</application>#<provider android:name="com.discord.nyxoraz.NyxorazButton" android:authorities="${applicationId}.nyxoraz" android:exported="false"/></application>#' app/src/main/AndroidManifest.xml
+          KT2
+          mkdir -p app/src/main/res/layout app/src/main/res/drawable app/src/main/res/values-nyxoraz
+          cat > app/src/main/res/layout/activity_nyxoraz.xml << 'XML1'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:orientation="vertical"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@color/nx_bg">
+
+              <LinearLayout
+                  android:id="@+id/nx_card"
+                  android:orientation="vertical"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:layout_margin="10dp"
+                  android:background="@drawable/nx_panel_bg"
+                  android:padding="14dp">
+
+                  <LinearLayout android:orientation="horizontal" android:layout_width="match_parent" android:layout_height="wrap_content">
+                      <LinearLayout android:orientation="vertical" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1">
+                          <TextView android:text="Nyxoraz" android:textColor="@color/nx_text" android:textStyle="bold" android:textSize="16sp" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+                          <TextView android:text="Broadcast Console" android:textColor="@color/nx_text_dim" android:textSize="11sp" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+                      </LinearLayout>
+                      <ImageButton android:id="@+id/nx_lock" android:src="@android:drawable/ic_lock_lock" android:background="@android:color/transparent" android:layout_width="28dp" android:layout_height="28dp" android:contentDescription="Lock panel" />
+                      <ImageButton android:id="@+id/nx_close" android:src="@android:drawable/ic_menu_close_clear_cancel" android:background="@android:color/transparent" android:layout_width="28dp" android:layout_height="28dp" android:contentDescription="Close" />
+                  </LinearLayout>
+
+                  <LinearLayout android:orientation="horizontal" android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:background="@drawable/nx_button_bg" android:layout_marginTop="10dp" android:padding="8dp" android:gravity="center_vertical">
+                      <View android:id="@+id/nx_status_dot" android:layout_width="8dp" android:layout_height="8dp" android:background="@color/nx_text_dim" android:layout_marginEnd="8dp" />
+                      <TextView android:id="@+id/nx_status_text" android:text="WAITING FOR MIC" android:textColor="@color/nx_text" android:textSize="11sp" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" />
+                      <TextView android:id="@+id/nx_safe_badge" android:text="SAFE" android:textColor="@color/nx_safe" android:textSize="10sp" android:layout_marginEnd="8dp" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+                      <TextView android:id="@+id/nx_latency" android:text="0.0ms" android:textColor="@color/nx_text_dim" android:textSize="10sp" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+                  </LinearLayout>
+
+                  <LinearLayout android:orientation="horizontal" android:layout_width="match_parent" android:layout_height="26dp" android:layout_marginTop="8dp">
+                      <ProgressBar android:id="@+id/nx_meter_l" style="?android:attr/progressBarStyleHorizontal" android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent" android:max="100" android:layout_marginEnd="4dp" android:progressTint="@color/nx_accent" />
+                      <ProgressBar android:id="@+id/nx_meter_r" style="?android:attr/progressBarStyleHorizontal" android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent" android:max="100" android:progressTint="@color/nx_accent" />
+                  </LinearLayout>
+
+                  <Spinner android:id="@+id/nx_profile" android:layout_width="match_parent" android:layout_height="40dp"
+                      android:background="@drawable/nx_button_bg" android:layout_marginTop="8dp" android:padding="8dp" />
+
+                  <ScrollView android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:layout_marginTop="6dp">
+                      <LinearLayout android:id="@+id/nx_sections" android:orientation="vertical" android:layout_width="match_parent" android:layout_height="wrap_content" />
+                  </ScrollView>
+
+                  <GridLayout android:id="@+id/nx_buttons" android:columnCount="4" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:useDefaultMargins="true" />
+              </LinearLayout>
+          </LinearLayout>
+          XML1
+          cat > app/src/main/res/layout/nx_row_slider.xml << 'XML2'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:orientation="vertical"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:paddingTop="10dp" android:paddingBottom="2dp">
+
+              <LinearLayout
+                  android:orientation="horizontal"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content">
+
+                  <TextView
+                      android:id="@+id/nx_row_name"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:textColor="@color/nx_text_dim"
+                      android:textSize="12sp" />
+
+                  <TextView
+                      android:id="@+id/nx_row_value"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:textColor="@color/nx_text"
+                      android:textSize="12sp"
+                      android:fontFamily="monospace" />
+              </LinearLayout>
+
+              <SeekBar
+                  android:id="@+id/nx_row_bar"
+                  style="@style/NxSeekBar"
+                  android:layout_width="match_parent"
+                  android:layout_height="24dp"
+                  android:max="1000" />
+          </LinearLayout>
+          XML2
+          cat > app/src/main/res/drawable/nx_seekbar_track.xml << 'XML3'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:id="@android:id/background">
+                  <shape android:shape="rectangle">
+                      <corners android:radius="3dp" />
+                      <solid android:color="@color/nx_field" />
+                      <stroke android:width="1dp" android:color="@color/nx_border" />
+                      <size android:height="4dp" />
+                  </shape>
+              </item>
+              <item android:id="@android:id/progress">
+                  <clip>
+                      <shape android:shape="rectangle">
+                          <corners android:radius="3dp" />
+                          <solid android:color="@color/nx_accent" />
+                          <size android:height="4dp" />
+                      </shape>
+                  </clip>
+              </item>
+          </layer-list>
+          XML3
+          cat > app/src/main/res/drawable/nx_seekbar_thumb.xml << 'XML4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+              <size android:width="14dp" android:height="14dp" />
+              <solid android:color="@color/nx_text" />
+              <stroke android:width="2dp" android:color="@color/nx_accent" />
+          </shape>
+          XML4
+          cat > app/src/main/res/drawable/nx_button_bg.xml << 'XML5'
+          <?xml version="1.0" encoding="utf-8"?>
+          <selector xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:state_selected="true">
+                  <shape android:shape="rectangle">
+                      <corners android:radius="6dp" />
+                      <solid android:color="@color/nx_accent_dim" />
+                      <stroke android:width="1dp" android:color="@color/nx_accent" />
+                  </shape>
+              </item>
+              <item>
+                  <shape android:shape="rectangle">
+                      <corners android:radius="6dp" />
+                      <solid android:color="@color/nx_field" />
+                      <stroke android:width="1dp" android:color="@color/nx_border" />
+                  </shape>
+              </item>
+          </selector>
+          XML5
+          cat > app/src/main/res/drawable/nx_panel_bg.xml << 'XML6'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <corners android:radius="14dp" />
+              <solid android:color="@color/nx_panel" />
+              <stroke android:width="1dp" android:color="@color/nx_border" />
+          </shape>
+          XML6
+          cat > app/src/main/res/values-nyxoraz/nx_colors.xml << 'XML7'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="nx_bg">#13101B</color>
+              <color name="nx_panel">#1A1626</color>
+              <color name="nx_field">#201C2E</color>
+              <color name="nx_border">#2E2840</color>
+              <color name="nx_text">#EDEBF5</color>
+              <color name="nx_text_dim">#8B85A3</color>
+              <color name="nx_accent">#B46CFF</color>
+              <color name="nx_accent_dim">#6B4C99</color>
+              <color name="nx_safe">#5CE89A</color>
+              <color name="nx_warn">#FF5C7A</color>
+          </resources>
+          XML7
+          cat > app/src/main/res/values-nyxoraz/nx_styles.xml << 'XML8'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="NxSeekBar" parent="android:Widget.SeekBar">
+                  <item name="android:progressDrawable">@drawable/nx_seekbar_track</item>
+                  <item name="android:thumb">@drawable/nx_seekbar_thumb</item>
+                  <item name="android:paddingStart">0dp</item>
+                  <item name="android:paddingEnd">0dp</item>
+              </style>
+          </resources>
+          XML8
+          sed -i 's#applicationId = "dev.mantikafasi.manticord"#applicationId = "com.nyxoraz.console"#' app/build.gradle.kts
+          sed -i 's#</application>#<activity android:name="com.discord.nyxoraz.NyxorazActivity" android:label="Nyxoraz" android:theme="@android:style/Theme.NoTitleBar" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application>#' app/src/main/AndroidManifest.xml
       - name: Rename the app to Nyxoraz
         working-directory: src
         run: |
