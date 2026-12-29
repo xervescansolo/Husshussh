@@ -1,0 +1,65 @@
+name: Build Nyxoraz APK
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mine
+      - name: Clone full Microcord source
+        run: git clone --depth 1 https://git.hoodnet.work/microcord/microcord.git src
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Show which mic class the voice library uses
+        run: |
+          grep -aoE 'org[/_]webrtc[/_][A-Za-z_/]*AudioRecord' src/app/src/main/jniLibs/arm64-v8a/libdiscord.so | sort -u || echo "no match"
+      - name: Add Nyxoraz
+        working-directory: src
+        run: |
+          dir=app/src/main/java/com/discord/nyxoraz
+          mkdir -p $dir
+          find ../mine -name 'Nyxoraz*.kt' -exec cp {} $dir/ \;
+          cat > $dir/NyxorazActivity.kt <<'KT'
+          package com.discord.nyxoraz
+
+          import android.app.Activity
+          import android.os.Bundle
+
+          class NyxorazActivity : Activity() {
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  NyxorazPanel.show(this)
+              }
+          }
+          KT
+          sed -i 's#</application>#<activity android:name="com.discord.nyxoraz.NyxorazActivity" android:label="Nyxoraz Panel" android:exported="true" android:taskAffinity=".nyxoraz"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application>#' app/src/main/AndroidManifest.xml
+      - name: Rename the app to Nyxoraz
+        working-directory: src
+        run: |
+          sed -i 's#\(name="manticord_app_name">\)[^<]*<#\1Nyxoraz<#' app/src/main/res/values*/*.xml
+          grep -q 'manticord_app_name">Nyxoraz<' app/src/main/res/values/manticord.xml
+      - name: Build debug APK
+        working-directory: src
+        run: |
+          mkdir -p ~/.gradle
+          echo 'org.gradle.jvmargs=-Xmx3g' >> ~/.gradle/gradle.properties
+          echo 'kotlin.daemon.jvmargs=-Xmx4g' >> ~/.gradle/gradle.properties
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          bash scripts/build.sh :app:assembleDebug
+      - name: Name the file Nyxoraz.apk
+        run: |
+          out=src/app/build/outputs/apk/debug
+          apk=$out/app-debug.apk
+          [ -f "$apk" ] || apk=$(find $out -name '*arm64*.apk' | head -n 1)
+          cp "$apk" Nyxoraz.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nyxoraz
+          path: Nyxoraz.apk
+          retention-days: 3
