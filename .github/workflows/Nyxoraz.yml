@@ -550,7 +550,7 @@ jobs:
           </resources>
           XML8
           sed -i 's#applicationId = "dev.mantikafasi.manticord"#applicationId = "com.nyxoraz.console"#' app/build.gradle.kts
-          sed -i 's#</application>#<activity android:name="com.discord.nyxoraz.NyxorazActivity" android:label="Nyxoraz" android:theme="@android:style/Theme.NoTitleBar" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application>#' app/src/main/AndroidManifest.xml
+          sed -i 's#</application>#<activity android:name="com.discord.nyxoraz.NyxorazActivity" android:label="Nyxoraz Panel" android:theme="@android:style/Theme.NoTitleBar" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application>#' app/src/main/AndroidManifest.xml
       - name: Rename the app to Nyxoraz
         working-directory: src
         run: |
