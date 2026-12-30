@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="nyxoraz_bg_primary">#FF0A0A0F</color>
+    <color name="nyxoraz_bg_elevated">#FF14131D</color>
+    <color name="nyxoraz_surface_card">#FF1C1A29</color>
+    <color name="nyxoraz_surface_border">#FF2D2942</color>
+    <color name="nyxoraz_accent_purple">#FF8B5CF6</color>
+    <color name="nyxoraz_accent_purple_light">#FFA78BFA</color>
+    <color name="nyxoraz_accent_purple_deep">#FF6D28D9</color>
+    <color name="nyxoraz_text_primary">#FFF5F3FF</color>
+    <color name="nyxoraz_text_secondary">#FFA1A1AA</color>
+    <color name="nyxoraz_meter_safe">#FF10B981</color>
+    <color name="nyxoraz_meter_warn">#FFF59E0B</color>
+    <color name="nyxoraz_meter_clip">#FFEF4444</color>
+</resources>
