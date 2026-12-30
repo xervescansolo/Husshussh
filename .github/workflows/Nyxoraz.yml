@@ -29,7 +29,15 @@ jobs:
               public static void main(String[] args) throws Exception {
                   Path file = Path.of(args[0]);
                   ClassReader reader = new ClassReader(Files.readAllBytes(file));
-                  ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                  ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES) {
+                      protected String getCommonSuperClass(String type1, String type2) {
+                          try {
+                              return super.getCommonSuperClass(type1, type2);
+                          } catch (Throwable t) {
+                              return "java/lang/Object";
+                          }
+                      }
+                  };
                   int[] hits = {0};
                   reader.accept(new ClassVisitor(Opcodes.ASM8, writer) {
                       public MethodVisitor visitMethod(int a, String n, String d, String s, String[] e) {
@@ -46,10 +54,12 @@ jobs:
                               }
                           };
                       }
-                  }, 0);
+                  }, ClassReader.EXPAND_FRAMES);
                   if (hits[0] == 0) throw new IllegalStateException("mic call not found");
-                  Files.write(file, writer.toByteArray());
-                  System.out.println("patched " + hits[0]);
+                  byte[] out = writer.toByteArray();
+                  Files.write(file, out);
+                  new ClassReader(out).accept(new ClassVisitor(Opcodes.ASM8) {}, 0);
+                  System.out.println("patched " + hits[0] + " (frames recomputed, round-trip OK)");
               }
           }
           JAVA
