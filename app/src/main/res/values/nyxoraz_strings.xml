@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="nyxoraz_app_name">Nyxoraz</string>
+    <string name="nyxoraz_audio_studio_title">Nyxoraz Audio Studio</string>
+    <string name="nyxoraz_audio_studio_subtitle">Real-time microphone processing</string>
+    <string name="nyxoraz_action_bypass">Bypass</string>
+    <string name="nyxoraz_action_reset">Reset</string>
+    <string name="nyxoraz_label_input_gain">Input Gain</string>
+    <string name="nyxoraz_label_live_meter">Live Input Meter</string>
+    <string name="nyxoraz_label_eq">3-Band Equalizer</string>
+    <string name="nyxoraz_label_compressor">Compressor</string>
+    <string name="nyxoraz_label_noise_suppression">Noise Suppression</string>
+    <string name="nyxoraz_label_noise_gate">Noise Gate</string>
+    <string name="nyxoraz_label_deesser">De-Esser</string>
+    <string name="nyxoraz_label_saturation">Saturation</string>
+    <string name="nyxoraz_label_limiter">Output Limiter</string>
+    <string name="nyxoraz_attribution">Based on Microcord (AGPL-3.0-only). Not affiliated with Discord Inc.</string>
+</resources>
