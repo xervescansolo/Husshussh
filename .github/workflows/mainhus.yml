@@ -29,10 +29,14 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK (Platform 37 & Build Tools 36.0.0)
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platforms;android-37 build-tools;36.0.0 platform-tools'
+      - name: Set up Android SDK (Platform 37.0 & Build Tools 36.0.0)
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-37.0" "build-tools;36.0.0"
+          if [ ! -e "$ANDROID_HOME/platforms/android-37" ] && [ -d "$ANDROID_HOME/platforms/android-37.0" ]; then
+            ln -sfn "$ANDROID_HOME/platforms/android-37.0" "$ANDROID_HOME/platforms/android-37"
+          fi
 
       - name: Setup Gradle caching
         uses: gradle/actions/setup-gradle@v4
